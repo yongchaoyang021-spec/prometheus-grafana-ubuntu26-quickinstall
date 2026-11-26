@@ -1,0 +1,12 @@
+# Local overrides / output
+*.local.conf
+my.conf
+offline-build/
+*.tar.gz
+*.sha256
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
