@@ -230,6 +230,15 @@ install_offline() {
     fi
     [[ -d "$dir" ]] || die "Offline directory not found: $dir"
 
+    # The bundle ships the dashboard JSON — use it when the installer was
+    # copied without its dashboards/ folder (typical for intranet transfers).
+    local script_dir; script_dir=$(dirname "$(readlink -f "$0")")
+    if [[ -d "$dir/dashboards" && ! -f "$script_dir/dashboards/linux-basic.json" ]]; then
+        mkdir -p "$script_dir/dashboards"
+        cp "$dir"/dashboards/*.json "$script_dir/dashboards/"
+        info "Dashboard JSON taken from the offline bundle."
+    fi
+
     local debs_dir="$dir/debs"
     [[ -d "$debs_dir" ]] || die "'debs/' subfolder missing in $dir"
     local count; count=$(find "$debs_dir" -maxdepth 1 -name '*.deb' | wc -l)
