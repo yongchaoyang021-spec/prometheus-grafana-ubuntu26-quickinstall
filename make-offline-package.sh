@@ -3,6 +3,7 @@
 # make-offline-package.sh
 #
 # Build an offline installation bundle for Prometheus + Grafana on Ubuntu 26.04.
+# Script version: 1.0.2
 #
 # Run on an INTERNET-CONNECTED Ubuntu 26.04 machine with the SAME architecture
 # as the target intranet server. The tarball contains every .deb required for a
