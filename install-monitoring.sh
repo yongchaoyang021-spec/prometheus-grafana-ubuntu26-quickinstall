@@ -240,7 +240,15 @@ install_offline() {
         warn "dpkg reported issues, retrying configuration (offline)..."
         dpkg --configure -a >/dev/null 2>&1 || true
     }
-    dpkg --audit | grep -q . && warn "dpkg --audit reports issues; check $LOG_FILE"
+
+    local audit_out
+    audit_out=$(dpkg --audit 2>/dev/null || true)
+    if [[ -n "$audit_out" ]]; then
+        warn "Some packages are unpacked but NOT configured after the offline install:"
+        printf '%s\n' "$audit_out" | grep -E '^\s+[a-z0-9][a-z0-9+.-]*\s' | sed 's/^/         /'
+        warn "Typical cause: the bundle carries base-system packages newer than this host."
+        warn "Fix (online host): apt-get install -f    |    (offline): dpkg --force-depends --configure <pkg>"
+    fi
 
     # A packaged node_exporter in the bundle must not fight with an existing one
     if [[ "$NODE_EXPORTER_EXTERNAL" == "yes" ]]; then

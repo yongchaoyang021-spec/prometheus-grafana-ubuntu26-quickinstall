@@ -94,7 +94,15 @@ sudo bash install-monitoring.sh --install-alertmanager
 sudo bash make-offline-package.sh --output /root/offline-build
 # 需要 Alertmanager 也进离线包：
 sudo bash make-offline-package.sh --output /root/offline-build --alertmanager
+# 制作机已装过本栈 / 有更快的 apt 缓存时，用已有 deb 做种子，秒级完成大包：
+sudo bash make-offline-package.sh --output /root/offline-build --alertmanager \
+    --seed-cache /var/cache/apt/archives
 ```
+
+> 离线包会**自动剔除 systemd / libc / dbus 等核心系统包**（约 18 个）——这些包每台
+> Ubuntu 主机必然已有，而闭包解析按仓库最新快照下载，若目标主机基础包较旧，
+> 带上它们会造成「解包成功但配置失败」的版本错位。安装侧如果检测到未配置残留，
+> 会明确列出包名并给出修复命令。
 
 **制作后请校验完整性**：
 
@@ -237,6 +245,10 @@ tail -40 /var/log/prometheus-grafana-install.log
 
 ## 变更记录
 
+- **v1.0.1**（2026-11-27，离线全流程实机回归通过）
+  - `make-offline-package.sh` 新增 `--seed-cache <dir>`：用已有 apt 缓存/制作机已装 deb 预置下载目录，apt 只补缺失部分（401MB 的 Grafana 包可秒级复用）
+  - 离线包自动剔除 systemd / libc / dbus 家族核心系统包，修复「闭包按最新仓库解析导致版本错位、dpkg 解包后无法配置」的坑（实测 269→255 个 deb）
+  - 离线安装后检测未配置残留并给出明确修复指引
 - **v1.0.0**（2026-11-27，已在 Ubuntu 26.04 实机验证）
   - 首发：Prometheus + Grafana 原生 apt 一键部署，数据落 `/data`，systemd 托管
   - Grafana 自动 provisioning：Prometheus 数据源 + 「Linux 基础监控」面板
