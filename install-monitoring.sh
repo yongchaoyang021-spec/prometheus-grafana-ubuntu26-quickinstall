@@ -19,7 +19,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.0.0"
+SCRIPT_VERSION="1.0.0"
 ZABBIX_UNUSED=""   # placeholder to keep shellcheck quiet about empty vars
 
 C_GREEN='\033[0;32m'; C_YELLOW='\033[0;33m'; C_RED='\033[0;31m'; C_BLUE='\033[0;34m'; C_OFF='\033[0m'
@@ -50,6 +50,9 @@ SCRAPE_INTERVAL="15s"
 EXTRA_TARGETS=""            # comma separated ip:port list for node_exporter
 OPEN_FIREWALL="yes"
 REPLACE_NODE_EXPORTER="no"
+INSTALL_ALERTMANAGER="no"   # --install-alertmanager
+ALERTMANAGER_PORT="9093"
+SKIP_ALERT_RULES="no"       # --no-alert-rules (rules are installed together with alertmanager)
 OFFLINE_DIR=""
 CONFIG_FILE=""
 NON_INTERACTIVE="no"
@@ -58,7 +61,7 @@ CRED_FILE="/root/.grafana-admin-password"
 
 usage() {
     cat <<EOF
-Prometheus + Grafana one-click installer for Ubuntu 26.04 (v${VERSION})
+Prometheus + Grafana one-click installer for Ubuntu 26.04 (v${SCRIPT_VERSION})
 
 Usage: sudo bash $0 [options]
 
@@ -71,6 +74,9 @@ Usage: sudo bash $0 [options]
   --scrape-interval <duration>  Global scrape interval (default: 15s)
   --extra-targets <ip:port,...> Additional node_exporter targets to scrape
   --replace-node-exporter       Replace an existing node_exporter on :9100
+  --install-alertmanager       Also install Alertmanager + basic alert rules
+  --alertmanager-port <port>   Alertmanager listen port (default: 9093)
+  --no-alert-rules             Do not install the bundled basic alert rules
   --no-firewall                 Do not open ports in ufw
   --skip-dashboard              Do not provision the bundled dashboard
   --offline <dir|tar.gz>        Install from an offline bundle
@@ -91,6 +97,9 @@ while [[ $# -gt 0 ]]; do
         --scrape-interval)        SCRAPE_INTERVAL="$2"; shift 2 ;;
         --extra-targets)          EXTRA_TARGETS="$2"; shift 2 ;;
         --replace-node-exporter)  REPLACE_NODE_EXPORTER="yes"; shift ;;
+        --install-alertmanager)   INSTALL_ALERTMANAGER="yes"; shift ;;
+        --alertmanager-port)      ALERTMANAGER_PORT="$2"; shift 2 ;;
+        --no-alert-rules)         SKIP_ALERT_RULES="yes"; shift ;;
         --no-firewall)            OPEN_FIREWALL="no"; shift ;;
         --skip-dashboard)         SKIP_DASHBOARD="yes"; shift ;;
         --offline)                OFFLINE_DIR="$2"; shift 2 ;;
@@ -195,6 +204,7 @@ install_packages() {
 
         local pkgs=(prometheus grafana)
         [[ "$NODE_EXPORTER_EXTERNAL" == "yes" ]] || pkgs+=(prometheus-node-exporter)
+        [[ "$INSTALL_ALERTMANAGER" == "yes" ]] && pkgs+=(prometheus-alertmanager)
 
         info "Installing: ${pkgs[*]}"
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"
@@ -204,6 +214,9 @@ install_packages() {
     info "  prometheus            : $(dpkg-query -W -f='${Version}' prometheus 2>/dev/null || echo '?')"
     info "  node_exporter         : $(dpkg-query -W -f='${Version}' prometheus-node-exporter 2>/dev/null || echo 'external / existing')"
     info "  grafana               : $(dpkg-query -W -f='${Version}' grafana 2>/dev/null || echo '?')"
+    if [[ "$INSTALL_ALERTMANAGER" == "yes" ]]; then
+        info "  alertmanager          : $(dpkg-query -W -f='${Version}' prometheus-alertmanager 2>/dev/null || echo '?')"
+    fi
 }
 
 install_offline() {
@@ -274,6 +287,25 @@ scrape_configs:
       - targets: [${targets}]
 EOF
 
+    if [[ "$INSTALL_ALERTMANAGER" == "yes" ]]; then
+        cat >> "$tmp_cfg" <<EOF
+
+rule_files:
+  - /etc/prometheus/alert_rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['localhost:${ALERTMANAGER_PORT}']
+EOF
+    fi
+
+    # Write the alert rules BEFORE 'promtool check config', because promtool
+    # validates that every file listed in rule_files actually exists.
+    if [[ "$INSTALL_ALERTMANAGER" == "yes" && "$SKIP_ALERT_RULES" == "no" ]]; then
+        write_alert_rules_file
+    fi
+
     if command -v promtool >/dev/null 2>&1; then
         promtool check config "$tmp_cfg" >/dev/null 2>&1 \
             || die "Generated prometheus.yml failed 'promtool check config'."
@@ -291,6 +323,74 @@ ARGS="--config.file=/etc/prometheus/prometheus.yml \
 EOF
 
     info "prometheus.yml written (scraping: prometheus + ${targets})"
+}
+
+write_alert_rules_file() {
+    cat > /etc/prometheus/alert_rules.yml <<'RULES'
+# Managed by install-monitoring.sh — basic Linux host alert rules.
+# Thresholds are conservative defaults; tune them for your environment.
+groups:
+  - name: basic-linux-alerts
+    rules:
+      - alert: InstanceDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "实例失联 ({{ $labels.instance }})"
+          description: "目标 {{ $labels.job }}/{{ $labels.instance }} 已超过 2 分钟无法抓取。"
+
+      - alert: HighCPU
+        expr: 100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU 使用率过高 ({{ $labels.instance }})"
+          description: "CPU 使用率 {{ $value | printf \"%.1f\" }}% 持续 10 分钟高于 85%。"
+
+      - alert: HighMemory
+        expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "内存使用率过高 ({{ $labels.instance }})"
+          description: "内存使用率 {{ $value | printf \"%.1f\" }}% 高于 90%。"
+
+      - alert: DiskSpaceLow
+        expr: (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}) * 100 > 85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "磁盘空间不足 ({{ $labels.instance }} {{ $labels.mountpoint }})"
+          description: "挂载点 {{ $labels.mountpoint }} 已使用 {{ $value | printf \"%.1f\" }}%。"
+
+      - alert: DiskAlmostFull
+        expr: (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}) * 100 > 95
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "磁盘将满 ({{ $labels.instance }} {{ $labels.mountpoint }})"
+          description: "挂载点 {{ $labels.mountpoint }} 已使用 {{ $value | printf \"%.1f\" }}%，请立即处理。"
+
+      - alert: HighLoad
+        expr: node_load1 / count by (instance) (node_cpu_seconds_total{mode="idle"}) > 2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "系统负载过高 ({{ $labels.instance }})"
+          description: "load1 / CPU 核数 = {{ $value | printf \"%.2f\" }}，持续 15 分钟高于 2。"
+RULES
+    if command -v promtool >/dev/null 2>&1; then
+        promtool check rules /etc/prometheus/alert_rules.yml >/dev/null 2>&1 \
+            || die "Generated alert_rules.yml failed 'promtool check rules'."
+    fi
+    info "Basic alert rules installed: /etc/prometheus/alert_rules.yml"
 }
 
 #------------------------------------------------------------------------------
@@ -344,6 +444,21 @@ datasources:
       timeInterval: ${SCRAPE_INTERVAL}
 EOF
 
+    if [[ "$INSTALL_ALERTMANAGER" == "yes" ]]; then
+        cat > /etc/grafana/provisioning/datasources/alertmanager.yml <<EOF
+apiVersion: 1
+datasources:
+  - name: Alertmanager
+    uid: alertmanager
+    type: alertmanager
+    access: proxy
+    url: http://localhost:${ALERTMANAGER_PORT}
+    jsonData:
+      implementation: prometheus
+EOF
+        info "Alertmanager datasource provisioned."
+    fi
+
     # Dashboard provisioning
     mkdir -p "$DATA_DIR/grafana/dashboards"
     cat > /etc/grafana/provisioning/dashboards/default.yml <<EOF
@@ -373,6 +488,82 @@ EOF
     chown -R grafana:grafana "$DATA_DIR/grafana" 2>/dev/null || true
 
     info "Grafana admin user: ${GRAFANA_ADMIN_USER} (password in ${CRED_FILE})"
+}
+
+#------------------------------------------------------------------------------
+# Alertmanager + basic alert rules (optional)
+#------------------------------------------------------------------------------
+configure_alerting() {
+    [[ "$INSTALL_ALERTMANAGER" == "yes" ]] || return 0
+    step "Configuring Alertmanager and alert rules"
+
+    # Alertmanager data on the persistent data volume
+    mkdir -p "$DATA_DIR/alertmanager"
+    chown -R prometheus:prometheus "$DATA_DIR/alertmanager"
+    chmod 750 "$DATA_DIR/alertmanager"
+
+    install -d -m 0755 /etc/systemd/system/prometheus-alertmanager.service.d
+    cat > /etc/systemd/system/prometheus-alertmanager.service.d/override.conf <<EOF
+# Managed by install-monitoring.sh
+[Service]
+ExecStart=
+ExecStart=/usr/bin/prometheus-alertmanager \
+  --config.file=/etc/prometheus/alertmanager.yml \
+  --storage.path=${DATA_DIR}/alertmanager \
+  --web.listen-address=:${ALERTMANAGER_PORT}
+EOF
+
+    # Minimal routing config: everything goes to the "example" receiver (noop)
+    cat > /etc/prometheus/alertmanager.yml <<'EOF'
+# Managed by install-monitoring.sh — replace receivers with your own
+# (webhook / email / DingTalk / WeCom ...) to get real notifications.
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ['alertname', 'instance']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  receiver: 'default'
+
+receivers:
+  - name: 'default'
+    webhook_configs:
+      - url: 'http://localhost:5001/alert-hook'   # placeholder, harmless if unreachable
+        send_resolved: true
+EOF
+
+    info "Alertmanager configured (port ${ALERTMANAGER_PORT}, data in ${DATA_DIR}/alertmanager)."
+    warn "The default receiver is a placeholder webhook — edit /etc/prometheus/alertmanager.yml to add real notifications."
+}
+
+#------------------------------------------------------------------------------
+# Keep the Grafana DB admin password in sync on re-runs.
+# GF_SECURITY_ADMIN_PASSWORD only applies when the admin user is FIRST
+# created; later runs must reset it via the grafana cli.
+#------------------------------------------------------------------------------
+sync_grafana_admin() {
+    local code
+    code=$(curl -s -o /dev/null -w '%{http_code}' \
+        -u "${GRAFANA_ADMIN_USER}:${GRAFANA_ADMIN_PASSWORD}" \
+        "http://localhost:${GRAFANA_PORT}/api/user" 2>/dev/null || echo 000)
+    [[ "$code" == "200" ]] && return 0
+
+    warn "Grafana admin credentials out of sync with the existing DB — resetting via grafana cli..."
+    if [[ -d /usr/share/grafana ]]; then
+        ( cd /usr/share/grafana && GF_PATHS_DATA="${DATA_DIR}/grafana" \
+            ./bin/grafana cli admin reset-admin-password "$GRAFANA_ADMIN_PASSWORD" \
+            >/dev/null 2>&1 ) || warn "grafana cli reset returned an error."
+        # A restart clears brute-force login protection if earlier attempts failed
+        systemctl restart grafana-server
+        sleep 5
+        code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -u "${GRAFANA_ADMIN_USER}:${GRAFANA_ADMIN_PASSWORD}" \
+            "http://localhost:${GRAFANA_PORT}/api/user" 2>/dev/null || echo 000)
+        [[ "$code" == "200" ]] && info "Grafana admin password re-synced." \
+            || warn "Admin login still failing — check ${CRED_FILE} and try again in ~15 min (brute-force lock)."
+    fi
 }
 
 #------------------------------------------------------------------------------
@@ -409,9 +600,11 @@ start_services() {
 
     local svcs=(prometheus grafana-server)
     [[ "$NODE_EXPORTER_EXTERNAL" == "yes" ]] || svcs+=(prometheus-node-exporter)
+    [[ "$INSTALL_ALERTMANAGER" == "yes" ]] && svcs+=(prometheus-alertmanager)
 
     systemctl enable "${svcs[@]}" >/dev/null 2>&1 || true
     systemctl restart "${svcs[@]}"
+    sync_grafana_admin
 
     local s
     for s in "${svcs[@]}"; do
@@ -457,6 +650,20 @@ verify() {
         err "Grafana health endpoint not reachable"; failed=1
     fi
 
+    if [[ "$INSTALL_ALERTMANAGER" == "yes" ]]; then
+        if wait_http "http://localhost:${ALERTMANAGER_PORT}/-/healthy" 30; then
+            info "Alertmanager /-/healthy  : OK"
+        else
+            err "Alertmanager health endpoint not reachable"; failed=1
+        fi
+
+        if curl -fsS "http://localhost:${PROM_PORT}/api/v1/rules" 2>/dev/null | grep -q '"InstanceDown"'; then
+            info "Prometheus alert rules   : loaded"
+        else
+            warn "Alert rules not visible yet (may need one more evaluation cycle)"
+        fi
+    fi
+
     if [[ "$NODE_EXPORTER_EXTERNAL" == "no" ]]; then
         if curl -fsS "http://localhost:9100/metrics" >/dev/null 2>&1; then
             info "node_exporter :9100   : OK"
@@ -494,11 +701,12 @@ summary() {
     cat <<EOF
 
 ==============================================================
-  Prometheus + Grafana 部署完成 (installer v${VERSION})
+  Prometheus + Grafana 部署完成 (installer v${SCRIPT_VERSION})
 ==============================================================
   Prometheus : http://${ip}:${PROM_PORT}
   Grafana    : http://${ip}:${GRAFANA_PORT}
   node_exp   : http://${ip}:9100/metrics
+$([[ "$INSTALL_ALERTMANAGER" == "yes" ]] && echo "  Alertmanager: http://${ip}:${ALERTMANAGER_PORT}" || true)
 
   Grafana 账号 : ${GRAFANA_ADMIN_USER}
   密码         : ${GRAFANA_ADMIN_PASSWORD}
@@ -519,11 +727,12 @@ EOF
 
 #------------------------------------------------------------------------------
 main() {
-    step "Prometheus + Grafana installer v${VERSION}"
+    step "Prometheus + Grafana installer v${SCRIPT_VERSION}"
     preflight
     install_packages
     configure_prometheus
     configure_grafana
+    configure_alerting
     configure_apparmor
     start_services
     configure_firewall

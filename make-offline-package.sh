@@ -28,10 +28,12 @@ die()  { err "$*"; exit 1; }
 
 UBUNTU_VERSION="26.04"
 OUTPUT_DIR="$(pwd)"
+WITH_ALERTMANAGER="no"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --output) OUTPUT_DIR="$2"; shift 2 ;;
+        --alertmanager) WITH_ALERTMANAGER="yes"; shift ;;
         -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "Unknown option: $1" ;;
     esac
@@ -74,6 +76,7 @@ info "Downloading Prometheus, node_exporter, Grafana and ALL dependencies..."
 : > "${WORK_DIR}/empty-status"
 
 PKGS=(prometheus prometheus-node-exporter grafana)
+[[ "$WITH_ALERTMANAGER" == "yes" ]] && PKGS+=(prometheus-alertmanager)
 if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --download-only \
         -o Dir::State::status="${WORK_DIR}/empty-status" \
         -o Dir::Cache::archives="${DEBS_DIR}" \

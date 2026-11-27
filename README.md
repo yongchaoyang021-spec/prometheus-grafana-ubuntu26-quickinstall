@@ -7,16 +7,18 @@
 | Prometheus | Ubuntu 26.04 官方归档 | 2.53.5 |
 | node_exporter | Ubuntu 26.04 官方归档 | 1.10.2 |
 | Grafana | Grafana 官方 apt 源（flat `stable`，与发行版代号无关） | 13.3.2 |
+| Alertmanager（可选） | Ubuntu 26.04 官方归档 | 0.28.1 |
 
 特点：
 
 - 🖥️ **原生部署**：apt 包 + systemd，无容器层，排障直观；`systemctl status prometheus grafana-server` 就是全部
 - 📦 **在线 / 离线双模式**：离线包内含完整依赖闭包（apt 空状态解析，不会漏包）
-- 💾 **数据统一落 `/data`**：`/data/prometheus`、`/data/grafana`，可指定独立数据盘
+- 💾 **数据统一落 `/data`**：`/data/prometheus`、`/data/grafana`、`/data/alertmanager`，可指定独立数据盘
 - 📊 **开箱可用**：自动 provision Prometheus 数据源 + 自带「Linux 基础监控」面板（CPU/内存/磁盘/网络/负载/IO）
-- 🔐 **密码自动生成**：Grafana 管理员密码随机生成并存 `/root/.grafana-admin-password`（600）
+- 🔔 **可选告警**：`--install-alertmanager` 一并部署 Alertmanager + 6 条基础告警规则（实例失联/CPU/内存/磁盘/负载），Grafana 数据源同步注入
+- 🔐 **密码自动生成**：Grafana 管理员密码随机生成并存 `/root/.grafana-admin-password`（600）；重跑自动同步已有数据库
 - ♻️ **可重入**：失败修复后直接重跑；已存在的 node_exporter 会复用而非抢占 9100
-- 🤝 **与 Zabbix 可共存**：9090/3000/9100 不与 Zabbix 的 80/10050/10051 冲突
+- 🤝 **与 Zabbix 可共存**：9090/3000/9100/9093 不与 Zabbix 的 80/10050/10051 冲突
 
 ---
 
@@ -52,6 +54,9 @@ sudo bash install-monitoring.sh --extra-targets 10.0.0.11:9100,10.0.0.12:9100
 
 # 机器上已有 9100 占用的旧 exporter，想换成包内的
 sudo bash install-monitoring.sh --replace-node-exporter
+
+# 顺带部署 Alertmanager + 基础告警规则
+sudo bash install-monitoring.sh --install-alertmanager
 ```
 
 <details>
@@ -68,6 +73,9 @@ sudo bash install-monitoring.sh --replace-node-exporter
 | `--scrape-interval <d>` | `15s` | 全局抓取间隔 |
 | `--extra-targets <ip:port,...>` | — | 额外 node_exporter 目标 |
 | `--replace-node-exporter` | — | 替换已占用 9100 的旧 exporter |
+| `--install-alertmanager` | 不安装 | 同时安装 Alertmanager + 基础告警规则 |
+| `--alertmanager-port <p>` | `9093` | Alertmanager 监听端口 |
+| `--no-alert-rules` | — | 安装 Alertmanager 但不装自带告警规则 |
 | `--skip-dashboard` | — | 不部署自带面板 |
 | `--no-firewall` | — | 不改 ufw 规则 |
 | `--offline <dir\|tar.gz>` | — | 离线安装 |
@@ -84,6 +92,8 @@ sudo bash install-monitoring.sh --replace-node-exporter
 
 ```bash
 sudo bash make-offline-package.sh --output /root/offline-build
+# 需要 Alertmanager 也进离线包：
+sudo bash make-offline-package.sh --output /root/offline-build --alertmanager
 ```
 
 **制作后请校验完整性**：
@@ -139,8 +149,11 @@ curl -s http://localhost:9090/api/v1/targets | grep -o '"health":"[a-z]*"' | sor
 | `/etc/prometheus/prometheus.yml` | 抓取配置（脚本生成，可手工改后 `curl -X POST localhost:9090/-/reload`） |
 | `/etc/default/prometheus` | Prometheus 启动参数（数据目录、保留期、端口） |
 | `/etc/systemd/system/grafana-server.service.d/override.conf` | Grafana 数据目录/端口/管理员密码 |
+| `/etc/systemd/system/prometheus-alertmanager.service.d/override.conf` | Alertmanager 数据目录/端口 |
+| `/etc/prometheus/alertmanager.yml` | 告警通知路由（需自行配置接收器） |
+| `/etc/prometheus/alert_rules.yml` | 基础告警规则（可选安装） |
 | `/etc/grafana/provisioning/` | 数据源与面板自动配置 |
-| `/data/prometheus`、`/data/grafana` | 数据（TSDB / Grafana 数据库与面板） |
+| `/data/prometheus`、`/data/grafana`、`/data/alertmanager` | 数据（TSDB / Grafana 数据库与面板 / Alertmanager 静默与通知记录） |
 | `/root/.grafana-admin-password` | Grafana 管理员凭据（600） |
 | `/var/log/prometheus-grafana-install.log` | 安装日志 |
 
@@ -153,6 +166,19 @@ curl -s http://localhost:9090/api/v1/targets | grep -o '"health":"[a-z]*"' | sor
 
 脚本会检测 9100：若已有实例在监听，**默认复用它**（不装 `prometheus-node-exporter`，避免端口冲突），
 README 的 dashboard 依然能用。想换成包内版本则加 `--replace-node-exporter`。
+</details>
+
+<details>
+<summary>装了 Alertmanager，为什么没收到告警通知？</summary>
+
+脚本默认把通知发到一个占位 webhook（`http://localhost:5001/alert-hook`），不会真正送达。
+编辑 `/etc/prometheus/alertmanager.yml` 把 `webhook_configs` 换成你的真实接收器（钉钉/企业微信/邮件/Slack 等）后：
+
+```bash
+sudo systemctl restart prometheus-alertmanager
+```
+
+告警规则阈值在 `/etc/prometheus/alert_rules.yml`，改完 `curl -X POST http://localhost:9090/-/reload` 热加载。
 </details>
 
 <details>
@@ -208,6 +234,15 @@ tail -40 /var/log/prometheus-grafana-install.log
 - Ubuntu 26.04 (Resolute)，amd64 / arm64
 - 建议 ≥ 4 vCPU / 8 GB RAM / SSD；系统盘 ≥ 20 GB，数据盘按保留期与指标量估算
 - 外网模式需要能访问 `archive.ubuntu.com` 与 `apt.grafana.com`
+
+## 变更记录
+
+- **v1.0.0**（2026-11-27，已在 Ubuntu 26.04 实机验证）
+  - 首发：Prometheus + Grafana 原生 apt 一键部署，数据落 `/data`，systemd 托管
+  - Grafana 自动 provisioning：Prometheus 数据源 + 「Linux 基础监控」面板
+  - 可选 `--install-alertmanager`：Alertmanager 0.28 + 6 条基础告警规则，数据落 `/data/alertmanager`
+  - 离线包 `make-offline-package.sh`（完整依赖闭包 + SHA256 校验），支持 `--alertmanager`
+  - 重跑自愈：Grafana 管理员密码与已有数据库不一致时自动用 `grafana cli` 同步
 
 ## License
 
